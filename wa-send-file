@@ -112,11 +112,14 @@ def stage(paths):
         if tmpdir is None:
             os.makedirs(CACHE, exist_ok=True)
             tmpdir = tempfile.mkdtemp(dir=CACHE)
+        # Each staged item gets its own folder, so a zipped "photos" folder
+        # and a selected "photos.zip" can never overwrite each other.
+        slot = tempfile.mkdtemp(dir=tmpdir)
         if os.path.isdir(real):
             name = os.path.basename(real.rstrip(os.sep))
-            staged.append(shutil.make_archive(os.path.join(tmpdir, name), "zip", os.path.dirname(real), name))
+            staged.append(shutil.make_archive(os.path.join(slot, name), "zip", os.path.dirname(real), name))
         else:
-            dest = os.path.join(tmpdir, os.path.basename(real))
+            dest = os.path.join(slot, os.path.basename(real))
             shutil.copy2(real, dest)
             staged.append(dest)
     return staged, tmpdir
@@ -139,7 +142,10 @@ def main():
     if not shutil.which("wacli") or not shutil.which("zenity"):
         notify("WhatsApp", "wa-send-file needs wacli and zenity on PATH.", urgent=True)
         return 1
-    paths = [p for p in sys.argv[1:] if os.path.isfile(p) or os.path.isdir(p)]
+    # realpath + dict.fromkeys: the same item selected twice is sent once.
+    paths = list(dict.fromkeys(
+        os.path.realpath(p) for p in sys.argv[1:] if os.path.isfile(p) or os.path.isdir(p)
+    ))
     if not paths:
         notify("WhatsApp", "Nothing to send.", urgent=True)
         return 1
