@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Send files or folders over WhatsApp with wacli.
+
+Asks which wacli account to send from (skipped when there is only one),
+then which chat, then sends. Folders are zipped first.
+
+Usage:  wa-send-file PATH [PATH...]
+        WA_SEND_DRY=1 wa-send-file PATH   # print the send commands only
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+OTHER = "__other__"
+DRY = os.environ.get("WA_SEND_DRY") == "1"
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "wa-send")
+
+
+def zenity(*args):
+    r = subprocess.run(["zenity", *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def notify(title, body, urgent=False):
+    cmd = ["notify-send", "-a", "WhatsApp", "-i", "whatsapp", title, body]
+    if urgent:
+        cmd[1:1] = ["-u", "critical"]
+    subprocess.run(cmd)
+
+
+def wacli(account, *args):
+    return ["wacli", *(["--account", account] if account else []), *args]
+
+
+def read_json(cmd):
+    env = dict(os.environ, WACLI_READONLY="1")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+        return json.loads(r.stdout).get("data")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+
+
+def load_accounts():
+    """[(name, label)] from wacli's config; [(None, 'WhatsApp')] if none are named."""
+    data = read_json(["wacli", "--json", "accounts", "list"]) or {}
+    accounts = [
+        (a["name"], a.get("label") or a["name"])
+        for a in data.get("accounts") or []
+        if a.get("name")
+    ]
+    return accounts or [(None, "WhatsApp")]
+
+
+def describe(paths):
+    names = ", ".join(os.path.basename(p.rstrip(os.sep)) for p in paths[:3])
+    return names + (f" +{len(paths) - 3} more" if len(paths) > 3 else "")
+
+
+def pick_account(accounts, paths):
+    if len(accounts) == 1:
+        return accounts[0]
+    rows = []
+    for name, label in accounts:
+        rows += [name, name, label]
+    choice = zenity(
+        "--list", "--title=Send via WhatsApp", f"--text=Send {describe(paths)} from:",
+        "--column=key", "--column=Account", "--column=Number",
+        "--hide-column=1", "--print-column=1", "--width=420", "--height=260", *rows,
+    )
+    return next((a for a in accounts if a[0] == choice), None)
+
+
+def pick_chat(account, label):
+    chats = read_json(wacli(account, "--json", "chats", "list", "--limit", "10000")) or []
+    rows = [OTHER, "✎ Type a number or name…", ""]
+    for c in chats:
+        jid = c.get("jid", "")
+        if not jid or jid.endswith(("@broadcast", "@newsletter")):
+            continue
+        rows += [jid, c.get("name") or jid.split("@")[0], "Group" if c.get("kind") == "group" else ""]
+    jid = zenity(
+        "--list", f"--title=Send via WhatsApp ({label})",
+        "--text=Pick a chat (start typing to search):",
+        "--column=jid", "--column=Chat", "--column=Type",
+        "--hide-column=1", "--print-column=1", "--width=520", "--height=640", *rows,
+    )
+    if jid == OTHER:
+        return zenity(
+            "--entry", f"--title=Send via WhatsApp ({label})",
+            "--text=Phone number with country code, or exact contact name:", "--width=460",
+        )
+    return jid
+
+
+def stage(paths):
+    """Zip folders, and copy files outside $HOME into ~/.cache/wa-send.
+
+    A sandboxed `wacli sync` service (PrivateTmp=yes) cannot see /tmp or
+    removable drives, so everything sent lives under $HOME.
+    """
+    staged, tmpdir = [], None
+    home = os.path.realpath(os.path.expanduser("~")) + os.sep
+    for p in paths:
+        real = os.path.realpath(p)
+        if os.path.isfile(real) and real.startswith(home):
+            staged.append(real)
+            continue
+        if tmpdir is None:
+            os.makedirs(CACHE, exist_ok=True)
+            tmpdir = tempfile.mkdtemp(dir=CACHE)
+        if os.path.isdir(real):
+            name = os.path.basename(real.rstrip(os.sep))
+            staged.append(shutil.make_archive(os.path.join(tmpdir, name), "zip", os.path.dirname(real), name))
+        else:
+            dest = os.path.join(tmpdir, os.path.basename(real))
+            shutil.copy2(real, dest)
+            staged.append(dest)
+    return staged, tmpdir
+
+
+def send(account, to, path):
+    """Returns None on success, else an error line."""
+    r = subprocess.run(wacli(account, "--json", "send", "file", "--to", to, "--file", path),
+                       capture_output=True, text=True)
+    try:
+        if r.returncode == 0 and json.loads(r.stdout).get("success"):
+            return None
+    except json.JSONDecodeError:
+        pass
+    lines = (r.stderr or r.stdout).strip().splitlines()
+    return lines[-1] if lines else "unknown error"
+
+
+def main():
+    if not shutil.which("wacli") or not shutil.which("zenity"):
+        notify("WhatsApp", "wa-send-file needs wacli and zenity on PATH.", urgent=True)
+        return 1
+    paths = [p for p in sys.argv[1:] if os.path.isfile(p) or os.path.isdir(p)]
+    if not paths:
+        notify("WhatsApp", "Nothing to send.", urgent=True)
+        return 1
+
+    picked = pick_account(load_accounts(), paths)
+    if not picked:
+        return 0
+    account, label = picked
+    to = pick_chat(account, label)
+    if not to:
+        return 0
+
+    if DRY:
+        for p in paths:
+            print(" ".join(wacli(account, "--json", "send", "file", "--to", to, "--file", p)))
+        return 0
+
+    progress = subprocess.Popen(
+        ["zenity", "--progress", "--pulsate", "--auto-close", "--no-cancel",
+         "--title=Send via WhatsApp", f"--text=Sending {describe(paths)}…"],
+        stdin=subprocess.PIPE, text=True,
+    )
+    failed, staged, tmpdir = [], [], None
+    try:
+        staged, tmpdir = stage(paths)
+        for path in staged:
+            err = send(account, to, path)
+            if err:
+                failed.append(f"{os.path.basename(path)}: {err}")
+    except OSError as e:
+        failed.append(str(e))
+    finally:
+        progress.stdin.close()
+        progress.wait()
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    if failed:
+        notify("WhatsApp: send failed", "\n".join(failed), urgent=True)
+        return 1
+    notify("WhatsApp", f"Sent {len(staged)} file(s) from {label}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
